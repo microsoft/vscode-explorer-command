@@ -130,33 +130,52 @@ class __declspec(uuid(DLL_UUID)) ExplorerCommandHandler final : public RuntimeCl
   IFACEMETHODIMP GetTitle(IShellItemArray* items, PWSTR* name) {
     static std::wstring cached_title;
     static bool title_cached = false;
-    
+
     if (!title_cached) {
+      // The shell shows this string, so it must never be derived from uninitialized
+      // stack memory: without a usable Title value the title degraded into garbage.
       const size_t kMaxStringLength = 1024;
-      wchar_t value_w[kMaxStringLength];
-      wchar_t expanded_value_w[kMaxStringLength];
+      wchar_t value_w[kMaxStringLength] = {};
+      wchar_t expanded_value_w[kMaxStringLength] = {};
       DWORD value_size_w = sizeof(value_w);
 #if defined(INSIDER)
       const wchar_t kTitleRegkey[] = L"Software\\Classes\\VSCodeInsidersContextMenu";
 #else
       const wchar_t kTitleRegkey[] = L"Software\\Classes\\VSCodeContextMenu";
 #endif
-      HKEY subhkey = nullptr;
-      LONG result = RegOpenKeyEx(HKEY_LOCAL_MACHINE, kTitleRegkey, 0, KEY_READ, &subhkey);
+      // A key that exists without a usable Title (the installer can leave one behind)
+      // must not shadow the next hive, and must never win over the built-in title.
+      auto read_title = [&](HKEY hive) -> LONG {
+        HKEY subhkey = nullptr;
+        LONG result = RegOpenKeyEx(hive, kTitleRegkey, 0, KEY_READ, &subhkey);
+        if (result != ERROR_SUCCESS) return result;
+
+        DWORD type = REG_EXPAND_SZ;
+        result = RegQueryValueEx(subhkey, L"Title", nullptr, &type,
+                                 reinterpret_cast<LPBYTE>(value_w), &value_size_w);
+        RegCloseKey(subhkey);
+        if (result == ERROR_SUCCESS &&
+            type != REG_SZ && type != REG_EXPAND_SZ) {
+          return ERROR_INVALID_DATATYPE;
+        }
+        return result;
+      };
+
+      LONG result = read_title(HKEY_LOCAL_MACHINE);
       if (result != ERROR_SUCCESS) {
-        result = RegOpenKeyEx(HKEY_CURRENT_USER, kTitleRegkey, 0, KEY_READ, &subhkey);
+        value_size_w = sizeof(value_w);
+        result = read_title(HKEY_CURRENT_USER);
       }
 
-      DWORD type = REG_EXPAND_SZ;
-      RegQueryValueEx(subhkey, L"Title", nullptr, &type,
-                      reinterpret_cast<LPBYTE>(&value_w), &value_size_w);
-      RegCloseKey(subhkey);
-      value_size_w = ExpandEnvironmentStrings(value_w, expanded_value_w, kMaxStringLength);
-      
-      if (value_size_w && value_size_w < kMaxStringLength) {
+      if (result == ERROR_SUCCESS && value_size_w > 0 &&
+          ExpandEnvironmentStrings(value_w, expanded_value_w, kMaxStringLength) > 0) {
         cached_title = expanded_value_w;
       } else {
-        cached_title = L"UnExpected Title";
+#if defined(INSIDER)
+        cached_title = L"Open with Code - Insiders";
+#else
+        cached_title = L"Open with Code";
+#endif
       }
       title_cached = true;
     }
